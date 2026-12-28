@@ -7,7 +7,8 @@ import { AUDIO_CHANNELS, pref, setPref } from '../util/prefs.js';
 import * as store from '../util/store.js';
 import { clock } from '../util/format.js';
 import { QUALITIES, qualityLabel, streamLimit } from '../util/quality.js';
-import { showMenu, relabel } from '../ui/menu.js';
+import { showMenu } from '../ui/menu.js';
+import { renderPlayerPanel } from '../ui/playerpanel.js';
 import { applyLook, drawLine, loadLook, lookSummary } from '../player/substyle.js';
 import { SubEditorPanel } from './subeditor.js';
 import * as icons from '../ui/icons.js';
@@ -18,6 +19,12 @@ const BUFFER_SECONDS = 30;
 const HEARTBEAT = 10000;
 const SLEEP_STEPS = [0, 15, 30, 45, 60, 90];
 const OSD_HIDE_MS = 4000;
+const AUDIO_RECHECK_MS = 4000;
+const AUDIO_RETUNE_MS = 25000;
+const AUDIO_WATCH_MS = 60000;
+const asList = value => Array.isArray(value) ? value : value ? [value] : [];
+const streams = (media, type) => asList(asList(media && media.Part)[0]?.Stream).filter(track => +track.streamType === type);
+const audioSignature = media => streams(media, 2).map(track => [track.index, track.codec, track.channels, track.samplingRate].join(':')).join(',');
 
 export function LivePlayerScreen(server, channel, airing) {
   const el = h('div', 'screen player live-player osd-on');
@@ -42,6 +49,7 @@ export function LivePlayerScreen(server, channel, airing) {
   const middle = h('div', 'osd-ctl-mid', controls);
   const right = h('div', 'osd-ctl-right', controls);
   const message = h('div', 'live-player-status', el);
+  const panel = h('div', 'tracks hidden', el);
   let direct = pref('liveDirectPlay') === 'on';
   let active;
   let release = Promise.resolve();
@@ -66,10 +74,21 @@ export function LivePlayerScreen(server, channel, airing) {
   let sleepAt = 0;
   let audioCheckedAt = 0;
   let knownAudio = '';
+  let audioSince = 0;
+  let audioProbeAt = 0;
+  let audioProbePending = false;
+  let audioRecovery = 0;
+  let sourceAudio = '';
+  let outputMedia;
+  let audioId;
+  let subtitleId;
   let subtitleTrack = null;
   let subtitleTimer = 0;
   let subtitleDelay = 0;
   let editor;
+  let panelMode = '';
+  let panelIndex = [1];
+  let panelCol = 0;
   let look = loadLook();
   applyLook(look, subs);
 
@@ -78,12 +97,13 @@ export function LivePlayerScreen(server, channel, airing) {
     { parent: middle, icon: icons.skip(-1, pref('skipBack')), label: 'Back', run: () => jump(-pref('skipBack')) },
     { parent: middle, icon: icons.pause, label: 'Pause', run: togglePause },
     { parent: middle, icon: icons.skip(1, pref('skipForward')), label: 'Forward', run: () => jump(pref('skipForward')) },
+    { parent: right, icon: icons.subtitles, label: 'Audio & Subtitles', run: openTracks },
     { parent: right, icon: icons.gear, label: 'Options', run: options },
   ];
   buttons.forEach(button => { button.el = h('div', 'osd-ctl', button.parent); button.el.title = button.label; button.el.innerHTML = button.icon; });
 
   function render() {
-    toggleClass(el, 'osd-on', visible && !editor);
+    toggleClass(el, 'osd-on', visible && !editor && !panelMode);
     buttons.forEach((button, i) => toggleClass(button.el, 'focus', i === focus));
     const icon = paused ? icons.play : icons.pause;
     if (buttons[2].el.innerHTML !== icon) buttons[2].el.innerHTML = icon;
@@ -140,11 +160,14 @@ export function LivePlayerScreen(server, channel, airing) {
     reveal();
   }
 
-  async function start() {
+  async function start({ recovering = false } = {}) {
     stop();
     const mine = generation;
     const current = () => alive && mine === generation;
     waiting = failed = paused = remuxed = false;
+    if (!recovering) { audioRecovery = 0; audioId = subtitleId = undefined; }
+    audioSince = 0;
+    audioProbePending = false;
     hint = 'Tuning ' + channel.title + '…';
     reveal();
     try {
@@ -157,7 +180,7 @@ export function LivePlayerScreen(server, channel, airing) {
     } catch (e) { if (current()) fail(liveError(e)); }
   }
 
-  async function openStream(remux, originalError) {
+  async function openStream(remux, originalError, refresh = false) {
     const mine = generation;
     const opening = ++attempt;
     let hadProgress = false;
@@ -173,8 +196,11 @@ export function LivePlayerScreen(server, channel, airing) {
     remuxed = remux;
     if (remux) { hint = 'Checking whether Plex can stream the original video and audio…'; render(); }
     try {
-      const url = await active.url({ remux });
-      if (!current() || !url) return;
+      const stream = await active.url({ remux, refresh, audioId, subtitleId });
+      if (!current() || !stream) return;
+      remuxed = stream.mode === 'remux';
+      outputMedia = stream.media;
+      sourceAudio = audioSignature(active.media());
       backend = createPlayer(stage, {
         onTime(ms) {
           if (!current()) return;
@@ -196,7 +222,7 @@ export function LivePlayerScreen(server, channel, airing) {
       hint = 'Opening live stream…';
       render();
       watchdog = setTimeout(() => retry('The channel did not start in time.'), BUFFER_SECONDS * 1000);
-      backend.open(url, { display: pref('displayMode'), bufferTimeout: BUFFER_SECONDS });
+      backend.open(stream.url, { display: pref('displayMode'), bufferTimeout: BUFFER_SECONDS });
       if (!current()) return;
       await backend.prepare();
       if (!current()) return;
@@ -207,6 +233,7 @@ export function LivePlayerScreen(server, channel, airing) {
       if (!current()) return;
       clearTimeout(watchdog);
       ready = true;
+      if (!audioSince) audioSince = Date.now();
       knownAudio = null;
       audioCheckedAt = 0;
       checkAudio();
@@ -259,6 +286,7 @@ export function LivePlayerScreen(server, channel, airing) {
     if (key === knownAudio) return;
     const changed = knownAudio !== null;
     knownAudio = key;
+    if (panelMode === 'tracks') drawPanel();
     if (tracks.length) {
       const current = backend.current('AUDIO');
       if (changed || !tracks.includes(current)) backend.selectAudio(tracks.includes(current) ? current : tracks[0]);
@@ -268,36 +296,57 @@ export function LivePlayerScreen(server, channel, airing) {
   function streamInfo() {
     const media = active && active.media();
     if (!media) return channel.title;
-    const part = Array.isArray(media.Part) ? media.Part[0] : media.Part;
-    const tracks = part && Array.isArray(part.Stream) ? part.Stream : [];
-    const video = tracks.find(track => +track.streamType === 1) || {};
-    const audio = tracks.find(track => +track.streamType === 2) || {};
+    const video = streams(media, 1)[0] || {};
+    const audio = streams(media, 2)[0] || {};
     const height = media.height || video.height;
     const source = [media.videoCodec || video.codec, height && height + 'p', media.audioCodec || audio.codec]
       .filter(Boolean).join(' · ').toUpperCase();
     return [channel.title, source && 'Source: ' + source, direct ? (remuxed ? 'Direct stream' : 'Direct play') : 'Auto'].filter(Boolean).join('  ·  ');
   }
 
-  function chooseTrack(type) {
-    if (!ready) return;
-    const isAudio = type === 'AUDIO';
-    const tracks = backend.tracks()[isAudio ? 'audio' : 'text'];
-    const current = isAudio ? backend.current(type) : subtitleTrack;
-    const select = track => {
-      if (!ready) return;
-      if (isAudio) {
-        if (!backend.selectAudio(track)) { hint = 'This audio track is unavailable.'; reveal(); }
-      } else if (backend.selectText(track)) {
-        subtitleTrack = track;
-        clearSubtitles();
-      }
-    };
-    const items = tracks.map((track, i) => ({ label: (isAudio ? 'Audio track ' : 'Subtitle ') + (i + 1), on: track === current, run: () => select(track) }));
-    if (!isAudio) items.unshift({ label: 'Off', on: current == null, run: () => select(null) });
-    showMenu({ title: isAudio ? 'Audio tracks' : 'Subtitles', onClose: reveal, items });
+  function trackLists() {
+    const audio = [], text = [{ label: 'Off', on: subtitleTrack == null && !subtitleId, run: () => selectSubtitle(null) }];
+    if (!ready || !backend) return [audio, text];
+    const native = backend.tracks();
+    const source = active.media();
+    const plexAudio = streams(source, 2).filter(track => track.id != null);
+    const plexText = streams(source, 3).filter(track => track.id != null);
+    const label = (track, fallback) => (track && (track.displayTitle || track.language || track.title)) || fallback;
+    if (!direct && plexAudio.length > native.audio.length) {
+      plexAudio.forEach((track, i) => audio.push({ label: label(track, 'Audio track ' + (i + 1)),
+        on: audioId != null ? audioId === track.id : !!track.selected || (i === 0 && !plexAudio.some(t => t.selected)),
+        run: () => { audioId = track.id; openStream(false, null, true); } }));
+    } else {
+      const current = backend.current('AUDIO');
+      const metadata = streams(outputMedia, 2);
+      native.audio.forEach((id, i) => audio.push({ label: label(metadata[i] || plexAudio[i], 'Audio track ' + (i + 1)), on: id === current,
+        run: () => { if (!backend.selectAudio(id)) hint = 'This audio track is unavailable.'; } }));
+    }
+    native.text.forEach((id, i) => text.push({ label: label(plexText[i], 'Subtitle ' + (i + 1)), on: id === subtitleTrack,
+      run: () => selectSubtitle(id) }));
+    if (!direct && !native.text.length && /^\d+$/.test(asList(source?.Part)[0]?.id)) {
+      plexText.forEach((track, i) => text.push({ label: label(track, 'Subtitle ' + (i + 1)), on: subtitleId === track.id,
+        run: () => { subtitleId = track.id; openStream(false, null, true); } }));
+    }
+    return [audio, text];
+  }
+
+  function selectSubtitle(id) {
+    if (!ready || !backend) return;
+    if (id == null && subtitleId) {
+      subtitleId = 0;
+      openStream(false, null, true);
+    } else if (backend.selectText(id)) {
+      subtitleTrack = id;
+      clearSubtitles();
+    } else if (id != null) {
+      hint = 'This subtitle track is unavailable.';
+    }
   }
 
   function editLook() {
+    panel.classList.add('hidden');
+    toggleClass(el, 'side-on', false);
     editor = SubEditorPanel({ container: el, onChange: () => {
       look = loadLook();
       applyLook(look, subs);
@@ -306,59 +355,158 @@ export function LivePlayerScreen(server, channel, airing) {
       editor.destroy();
       editor = null;
       clearSubtitles();
-      options();
+      showPanel();
     } });
     clearSubtitles();
     drawLine(look, subs, 'Subtitles will look like this');
-    render();
+  }
+
+  function optionRows() {
+    const choose = (title, values, current, pick) => showMenu({ title,
+      items: values.map(([id, label]) => ({ label, on: current === id, run: () => {
+        if (id !== current) pick(id);
+        if (panelMode) drawPanel();
+      } })) });
+    const cycle = (values, value, dir) => values[(values.indexOf(value) + dir + values.length) % values.length];
+    const rows = [
+      { heading: 'Playback' },
+      { label: 'Quality', value: qualityLabel(quality), pick: direct ? undefined : () => choose('Quality',
+        QUALITIES.map(q => [q.id, q.label]), quality, q => { quality = q; start(); }) },
+      { label: 'Force direct play', value: direct ? 'On' : 'Off', step: () => { direct = !direct; start(); } },
+      { label: 'Stream info', value: '', pick: () => showMenu({ title: 'Stream info', subtitle: streamInfo(), items: [{ label: 'OK', run: () => {} }] }) },
+      { label: 'Playback info', value: store.get('playbackInfo', false) ? 'On' : 'Off',
+        step: () => { store.set('playbackInfo', !store.get('playbackInfo', false)); render(); } },
+      { label: 'Sleep timer', value: sleepAt ? Math.max(1, Math.ceil((sleepAt - Date.now()) / 60000)) + ' min left' : 'Off', step: dir => {
+        sleepStep = (sleepStep + dir + SLEEP_STEPS.length) % SLEEP_STEPS.length;
+        sleepAt = sleepStep ? Date.now() + SLEEP_STEPS[sleepStep] * 60000 : 0;
+      } },
+      { label: 'Audio channels', value: AUDIO_CHANNELS[pref('audioChannels')], step: direct ? undefined : dir => {
+        setPref('audioChannels', cycle(['original', '6', '2'], String(pref('audioChannels')), dir));
+        start();
+      } },
+      { label: 'Display', value: pref('displayMode') === 'stretch' ? 'Stretch' : 'Fit', step: () => {
+        setPref('displayMode', pref('displayMode') === 'stretch' ? 'fit' : 'stretch');
+        if (backend) backend.setDisplay(pref('displayMode'));
+      } },
+      { heading: 'Subtitles' },
+      { label: 'Subtitle look', value: lookSummary(), pick: editLook },
+    ].filter(row => row.heading || row.step || row.pick);
+    if (subtitleTrack != null) {
+      const delay = value => { subtitleDelay = value; if (backend) backend.setSubtitleDelay(value); };
+      rows.push({ label: 'Sync', value: (subtitleDelay / 1000).toFixed(2) + ' s',
+        step: dir => delay(subtitleDelay + dir * 250), reset: () => delay(0) });
+    }
+    return rows;
+  }
+
+  function panelLists() {
+    if (panelMode === 'options') return [optionRows()];
+    const lists = trackLists();
+    if (!lists[0].length) lists[0].push({ label: ready ? 'No audio tracks available yet' : 'Waiting for the channel…', status: true });
+    return lists;
+  }
+
+  function drawPanel(focusedLabel) {
+    if (!panelMode || editor) return;
+    const heads = panelMode === 'options' ? [{ name: 'Options', icon: icons.gear }]
+      : [{ name: 'Audio', icon: icons.audio }, { name: 'Subtitles', icon: icons.subtitles }];
+    const lists = panelLists();
+    if (focusedLabel && panelMode === 'options') {
+      const next = lists[0].findIndex(row => row.label === focusedLabel);
+      if (next >= 0) panelIndex[0] = next;
+    }
+    panelIndex = lists.map((rows, i) => Math.min(panelIndex[i], rows.length - 1));
+    renderPlayerPanel(panel, { mode: panelMode, heads, lists, index: panelIndex, col: panelCol });
+  }
+
+  function showPanel() {
+    hide();
+    drawPanel();
+    toggleClass(panel, 'hidden', false);
+    toggleClass(el, 'side-on', true);
+    toggleClass(el, 'side-wide', panelMode === 'tracks');
   }
 
   function options() {
-    reveal();
-    const item = (label, value, pick) => ({ label: label + (value ? ': ' + value : ''), run: pick });
-    const toggle = (label, value, step) => {
-      const row = { label: label + ': ' + value(), stay: true };
-      row.adjust = dir => { step(dir); relabel(row, label + ': ' + value()); };
-      row.run = () => row.adjust(1);
-      return row;
-    };
-    const choose = (title, values, current, pick) => showMenu({ title, onClose: reveal,
-      items: values.map(([id, label]) => ({ label, on: current === id, run: () => { if (id !== current) pick(id); } })) });
-    const tracks = ready && backend ? backend.tracks() : { audio: [], text: [] };
-    const rows = [
-      { heading: 'Playback' },
-      { icon: icons.tv, label: 'Force direct play: ' + (direct ? 'On' : 'Off'), run: () => { direct = !direct; start(); } },
-      ...(!direct ? [item('Quality', qualityLabel(quality), () => choose('Quality', QUALITIES.map(q => [q.id, q.label]), quality, q => { quality = q; start(); }))] : []),
-      item('Stream info', '', () => showMenu({ title: 'Stream info', subtitle: streamInfo(), onClose: reveal, items: [{ label: 'OK', run: () => {} }] })),
-      toggle('Playback info', () => store.get('playbackInfo', false) ? 'On' : 'Off', () => { store.set('playbackInfo', !store.get('playbackInfo', false)); render(); }),
-      toggle('Sleep timer', () => sleepAt ? Math.max(1, Math.ceil((sleepAt - Date.now()) / 60000)) + ' min left' : 'Off', dir => {
-        sleepStep = (sleepStep + dir + SLEEP_STEPS.length) % SLEEP_STEPS.length;
-        sleepAt = sleepStep ? Date.now() + SLEEP_STEPS[sleepStep] * 60000 : 0;
-      }),
-      ...(!direct ? [item('Audio channels', AUDIO_CHANNELS[pref('audioChannels')], () => choose('Audio channels',
-        Object.entries(AUDIO_CHANNELS).reverse(), String(pref('audioChannels')), value => { setPref('audioChannels', value); start(); }))] : []),
-      ...(tracks.audio.length ? [item('Audio tracks', '', () => chooseTrack('AUDIO'))] : []),
-      toggle('Display', () => pref('displayMode') === 'stretch' ? 'Stretch' : 'Fit', () => {
-        setPref('displayMode', pref('displayMode') === 'stretch' ? 'fit' : 'stretch');
-        if (backend) backend.setDisplay(pref('displayMode'));
-      }),
-      { heading: 'Subtitles' },
-      ...(tracks.text.length ? [item('Subtitles', subtitleTrack == null ? 'Off' : 'On', () => chooseTrack('TEXT'))] : []),
-      item('Subtitle look', lookSummary(), editLook),
-    ];
-    if (subtitleTrack != null) rows.push(toggle('Sync', () => (subtitleDelay / 1000).toFixed(2) + ' s', dir => {
-      subtitleDelay += dir * 250;
-      if (backend) backend.setSubtitleDelay(subtitleDelay);
-    }));
-    showMenu({ title: 'Live TV options', onClose: reveal, items: rows });
+    panelMode = 'options';
+    panelCol = 0;
+    panelIndex = [1];
+    showPanel();
+  }
+
+  function openTracks() {
+    panelMode = 'tracks';
+    panelCol = 0;
+    panelIndex = trackLists().map(list => Math.max(0, list.findIndex(row => row.on)));
+    showPanel();
+  }
+
+  function closePanel() {
+    panelMode = '';
+    toggleClass(panel, 'hidden', true);
+    toggleClass(el, 'side-on', false);
+    toggleClass(el, 'side-wide', false);
+    hide();
+  }
+
+  function panelKey(action) {
+    if (action === 'back') { closePanel(); return true; }
+    if (action === 'stop') { router.back(); return true; }
+    const lists = panelLists();
+    const list = lists[panelCol];
+    const index = panelIndex[panelCol];
+    const row = list[index];
+    if (action === 'up' || action === 'down') {
+      const dir = action === 'up' ? -1 : 1;
+      let next = index + dir;
+      while (list[next] && list[next].heading) next += dir;
+      if (list[next]) panelIndex[panelCol] = next;
+    } else if (panelMode === 'tracks') {
+      if (action === 'left' || action === 'right') panelCol = action === 'left' ? 0 : 1;
+      if (action === 'enter' && row && row.run) { closePanel(); row.run(); render(); }
+    } else if (row && (action === 'left' || action === 'right' || action === 'enter')) {
+      if (row.pick) row.pick();
+      else if (action === 'enter' && row.reset) row.reset();
+      else if (row.step) row.step(action === 'left' ? -1 : 1);
+    }
+    drawPanel(panelMode === 'options' && ['left', 'right', 'enter'].includes(action) && row && row.label);
+    return true;
+  }
+
+  async function recoverAudio() {
+    const now = Date.now();
+    const elapsed = now - audioSince;
+    if (!ready || direct || paused || editor || audioRecovery >= 2 || audioProbePending || elapsed > AUDIO_WATCH_MS || now - audioProbeAt < AUDIO_RECHECK_MS) return;
+    audioProbeAt = now;
+    audioProbePending = true;
+    const mine = generation;
+    const opening = attempt;
+    try {
+      const media = await active.probeMedia().catch(() => null);
+      if (mine !== generation || attempt !== opening || !ready || paused) return;
+      const signature = audioSignature(media);
+      const nativeMissing = !backend.tracks().audio.length;
+      const newSource = signature && signature !== sourceAudio;
+      if (signature && (newSource || (nativeMissing && !audioSignature(outputMedia) && elapsed >= 8000)) && audioRecovery === 0) {
+        audioRecovery = 1;
+        hint = 'Opening the channel’s audio…';
+        openStream(false, null, true);
+      } else if (nativeMissing && (!sourceAudio || !audioSignature(outputMedia)) && elapsed >= AUDIO_RETUNE_MS) {
+        // The DVR capture itself can have been opened before the audio PID
+        // existed. A fresh tune is the same recovery as changing Audio channels.
+        audioRecovery = 2;
+        start({ recovering: true });
+      }
+    } finally { if (mine === generation) audioProbePending = false; }
   }
 
   const heartbeat = setInterval(() => {
     if (ready) active.report(paused ? 'paused' : 'playing', backend.time());
   }, HEARTBEAT);
   const checkPlayback = setInterval(() => {
-    if (sleepAt && Date.now() >= sleepAt && !router.hasModal() && !editor) { router.back(); return; }
+    if (sleepAt && Date.now() >= sleepAt && !router.hasModal() && !editor && !panelMode) { router.back(); return; }
     if (ready && !paused && !document.hidden && Date.now() - lastProgress > BUFFER_SECONDS * 1000) fail('No video received from the channel.');
+    else if (!document.hidden) recoverAudio();
   }, 1000);
 
   return {
@@ -376,6 +524,7 @@ export function LivePlayerScreen(server, channel, airing) {
     },
     onKey(action) {
       if (editor) return editor.key(action);
+      if (panelMode) return panelKey(action);
       switch (action) {
         case 'back': if (visible && ready) hide(); else router.back(); return true;
         case 'stop': router.back(); return true;

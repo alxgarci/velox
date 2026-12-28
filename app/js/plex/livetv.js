@@ -115,7 +115,8 @@ function copiesOriginal(media) {
 
 export function liveSession(server, channel, { forceDirect, maxBitrate, resolution, audioChannels } = {}) {
   const id = uuid();
-  const transcode = uuid();
+  const outputs = new Set();
+  let transcode = forceDirect ? id : uuid();
   const headers = { 'X-Plex-Session-Identifier': id };
   const location = connectionKind(server.uri) === 'local' ? 'lan' : 'wan';
   let tuned;
@@ -132,43 +133,63 @@ export function liveSession(server, channel, { forceDirect, maxBitrate, resoluti
   return {
     media() { return tuned && tuned.media; },
     canRemux() { return !!(tuned && tuned.path && !tuned.error); },
-    async url({ remux = false } = {}) {
+    async probeMedia() {
+      if (!tuned || !tuned.path || closed) return null;
+      const reply = await get(server, tuned.path, { headers, params: headers, timeout: 5000 });
+      const media = first(first(reply.Metadata)?.Media);
+      if (media && !closed) tuned.media = media;
+      return media || null;
+    },
+    async url({ remux = false, refresh = false, audioId, subtitleId } = {}) {
       const live = await pending;
       if (closed || !live) return null;
       if (live.error) throw new Error(live.error);
-      const params = { ...identity(), ...headers, 'X-Plex-Token': server.token };
-      if (forceDirect && !remux) {
-        let path = live.partPath;
-        if (!path) {
-          const detail = await get(server, live.path, { headers });
-          path = playlist(partOf(first(first(detail.Metadata)?.Media)).key);
-        }
+      if (refresh) transcode = uuid();
+      const partId = partOf(live.media).id;
+      if (!forceDirect && (subtitleId != null || audioId != null) && /^\d+$/.test(partId)) {
+        await request(server.uri + '/library/parts/' + partId, { method: 'PUT', token: server.token, raw: true,
+          params: { audioStreamID: audioId, subtitleStreamID: subtitleId, allParts: 0 } });
         if (closed) return null;
-        if (!path) throw new Error('Plex did not return a Direct Play playlist for this channel.');
-        const url = withQuery(server.uri + path, { ...params, hasMDE: 1, location });
-        const manifest = await request(url, { responseText: true, timeout: 12000,
-          headers: { ...headers, Accept: 'application/vnd.apple.mpegurl' } });
-        if (!/^\s*#EXTM3U/.test(manifest)) throw new Error('Plex did not return an HLS playlist.');
-        return closed ? null : url;
       }
+      const params = { ...identity(), ...headers, 'X-Plex-Token': server.token };
+      const directPlay = forceDirect && !remux;
       const codecs = forceDirect ? 'h264,hevc,mpeg2video&audioCodec=aac,ac3,eac3,mp2' : 'h264&audioCodec=aac,ac3,eac3';
       const extra = ['add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=' + codecs + ')'];
+      if (directPlay) extra.push('add-direct-play-profile(type=videoProfile&container=mpegts&videoCodec=' + codecs + '&subtitleCodec=*)');
       if (!forceDirect && audioChannels) extra.push('add-limitation(scope=videoAudioCodec&scopeName=*&type=upperBound&name=audio.channels&value=' + audioChannels + '&replace=true)');
+      // Direct playback addresses a consumer created under the tune's session
+      // identifier. PMS must register that resource through MDE before HLS.
       const options = { ...params, 'X-Plex-Platform': 'Generic', path: live.path, session: transcode,
-        hasMDE: 1, mediaIndex: 0, partIndex: 0, protocol: 'hls', directPlay: 0, directStream: 1, directStreamAudio: 1,
-        location, fastSeek: 1, subtitles: 'none', copyts: 0,
+        hasMDE: 1, mediaIndex: 0, partIndex: 0, protocol: 'hls', directPlay: directPlay ? 1 : 0, directStream: 1, directStreamAudio: 1,
+        location, fastSeek: 1, mediaBufferSize: 102400, subtitles: !forceDirect && subtitleId ? 'burn' : 'none',
+        audioStreamID: !forceDirect ? audioId : undefined, copyts: 0, offset: refresh ? -1 : undefined,
         maxVideoBitrate: !forceDirect && maxBitrate ? maxBitrate : undefined,
         videoResolution: !forceDirect && maxBitrate ? resolution : undefined,
         'X-Plex-Incomplete-Segments': 1, 'X-Plex-Client-Profile-Extra': extra.join('+'),
       };
       const url = withQuery(server.uri + '/video/:/transcode/universal/start.m3u8', options);
+      outputs.add(transcode);
       deciding = server.transcodeDecision(url);
       const reply = await deciding;
+      if (closed) return null;
       const decision = reply.MediaContainer || reply;
       if (+decision.generalDecisionCode >= 2000) throw new Error(decision.generalDecisionText || 'Plex refused to play this channel.');
       const output = first(first(decision.Metadata)?.Media);
-      if (forceDirect && (!output || !copiesOriginal(output))) throw new Error('Plex could not confirm original video and audio for this channel.');
-      return closed ? null : url;
+      const part = partOf(output);
+      const acceptedDirect = directPlay && (/^directplay$/i.test(part.decision || '') || +decision.directPlayDecisionCode === 1000);
+      if (acceptedDirect) {
+        const path = playlist(part.key) || live.partPath;
+        if (!path) throw new Error('Plex did not return a Direct Play playlist for this channel.');
+        const directUrl = withQuery(server.uri + path, { ...params, hasMDE: 1, location, 'X-Plex-Incomplete-Segments': 1 });
+        const manifest = await request(directUrl, { responseText: true, timeout: 12000,
+          headers: { ...headers, Accept: 'application/vnd.apple.mpegurl' } });
+        if (!/^\s*#EXTM3U/.test(manifest)) throw new Error('Plex did not return an HLS playlist.');
+        return closed ? null : { url: directUrl, mode: 'direct', media: output };
+      }
+      if (forceDirect && (!output || !copiesOriginal(output))) {
+        throw new Error('Plex requires conversion or did not confirm original audio and video for this connection.');
+      }
+      return { url, mode: forceDirect ? 'remux' : 'auto', media: output };
     },
     report(state, time) {
       if (!tuned || closed) return;
@@ -184,7 +205,7 @@ export function liveSession(server, channel, { forceDirect, maxBitrate, resoluti
         if (deciding) await deciding.catch(() => {});
         if (live.path) await timeline(live, 'stopped', 0).catch(() => {});
         await Promise.all([
-          deciding && server.stopTranscode(transcode),
+          ...[...outputs].map(output => server.stopTranscode(output)),
           live.subscription && request(server.uri + '/media/subscriptions/' + encodeURIComponent(live.subscription), {
             method: 'DELETE', token: server.token, timeout: 5000, raw: true,
           }).catch(() => {}),

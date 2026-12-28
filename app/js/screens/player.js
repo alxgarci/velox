@@ -3,6 +3,7 @@
 // only the audio/container converted. Seeking previews locally and only
 // commits once the user stops pressing, because AVPlay seeks are slow.
 import { DEV } from '../config.js';
+import { renderPlayerPanel } from '../ui/playerpanel.js';
 import { h, setText, setTransform, toggleClass, fitText } from '../util/dom.js';
 import { createPlayer } from '../platform/player.js';
 import { setScreenSaver, supports4K } from '../platform/tizen.js';
@@ -57,7 +58,6 @@ const LANGUAGES = {
   en: 'English', sv: 'Swedish', no: 'Norwegian', nb: 'Norwegian', da: 'Danish', fi: 'Finnish',
   de: 'German', fr: 'French', es: 'Spanish', it: 'Italian', nl: 'Dutch', pt: 'Portuguese', pl: 'Polish',
 };
-const PANEL_ROWS = 11;
 
 const SYNC_STEP = 250;
 
@@ -2191,37 +2191,7 @@ export function PlayerScreen(initial, { offset = null, queue = [], mediaIndex = 
   }
 
   function renderPanel() {
-    panel.innerHTML = '';
-    toggleClass(panel, 'searching', panelMode === 'search');
-    toggleClass(panel, 'options', panelMode === 'options');
-    panelHeads.forEach((head, c) => {
-      const col = h('div', 'tracks-col', panel);
-      const headEl = h('div', 'tracks-head', col);
-      headEl.innerHTML = head.icon;
-      h('span', '', headEl).textContent = head.name;
-      // Long lists scroll: show a window of rows around the focused one.
-      const list = panelLists[c];
-      const first = Math.max(0, Math.min(panelIndex[c] - (PANEL_ROWS >> 1), list.length - PANEL_ROWS));
-      list.slice(first, first + PANEL_ROWS).forEach((opt, j) => {
-        const i = first + j;
-        if (opt.heading) { h('div', 'tracks-group', col).textContent = opt.heading; return; }
-        const row = h('div', 'tracks-opt', col);
-        if (opt.step || opt.pick) {
-          h('span', 'opt-label', row).textContent = opt.label;
-          h('span', 'opt-value', row).textContent = opt.value;
-        } else {
-          row.textContent = opt.label;
-        }
-        toggleClass(row, 'on', !!opt.on);
-        toggleClass(row, 'picks', !!opt.pick && !opt.step);
-        toggleClass(row, 'status', !!opt.status);
-        toggleClass(row, 'focus', c === panelCol && i === panelIndex[c]);
-      });
-    });
-    const focused = panelLists[panelCol][panelIndex[panelCol]] || {};
-    h('div', 'tracks-hint', panel).textContent = panelMode === 'options' ? (focused.reset ? '◀ Earlier   ▶ Later   OK Reset' : focused.pick ? 'OK Choose' : '◀ ▶ Change   OK Next') + '   Back Close'
-      : panelMode === 'search' ? '◀ ▶ Column   OK Choose   Back Return'
-        : '◀ ▶ Audio / Subtitles   OK Choose   Back Close';
+    renderPlayerPanel(panel, { mode: panelMode, heads: panelHeads, lists: panelLists, index: panelIndex, col: panelCol });
   }
 
   async function choose(col, opt) {
