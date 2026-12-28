@@ -16,7 +16,7 @@ function avplayBackend(container, listener) {
     // aspect: display aspect ratio for anamorphic files, whose pixel aspect
     // AVPlay ignores; the picture is then fitted into a rect of that shape.
     // display: 'fit' keeps the picture's shape; 'stretch' fills the screen.
-    open(url, { uhd = false, aspect = 0, display = 'fit' } = {}) {
+    open(url, { uhd = false, aspect = 0, display = 'fit', bufferTimeout } = {}) {
       api.close();
       silenced = false;
       av.open(url);
@@ -25,6 +25,9 @@ function avplayBackend(container, listener) {
       api.setDisplay(display);
       if (uhd) {
         try { av.setStreamingProperty('SET_MODE_4K', 'TRUE'); } catch (e) { /* not a UHD panel */ }
+      }
+      if (bufferTimeout) {
+        try { av.setTimeoutForBuffering(bufferTimeout); } catch (e) { /* older firmware */ }
       }
       api._listen();
     },
@@ -71,6 +74,13 @@ function avplayBackend(container, listener) {
     },
     time() {
       try { return av.getCurrentTime(); } catch (e) { return 0; }
+    },
+    liveRange() {
+      try {
+        const [start, end] = av.getStreamingProperty('GET_LIVE_DURATION').split('|').map(Number);
+        if (start >= 0 && end > start) return { start, end };
+      } catch (e) { /* the stream or firmware doesn't expose a seek window */ }
+      return null;
     },
     tracks() {
       let info = [];
@@ -145,6 +155,10 @@ function videoBackend(container, listener) {
     pause() { v.pause(); },
     seek(ms) { v.currentTime = ms / 1000; return Promise.resolve(); },
     time() { return v.currentTime * 1000; },
+    liveRange() {
+      const last = v.seekable.length - 1;
+      return last < 0 ? null : { start: v.seekable.start(last) * 1000, end: v.seekable.end(last) * 1000 };
+    },
     tracks() { return { audio: [], text: [] }; },
     selectAudio() { return false; },
     current() { return null; },

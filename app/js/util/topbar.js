@@ -8,6 +8,7 @@ import { pref } from './prefs.js';
 
 // The icons, in their usual order.
 export const NAV_ICONS = [
+  ['live-tv', 'Live TV'],
   ['explore', 'Explore'], ['watchlist', 'Watchlist'], ['collections', 'Collections'], ['playlists', 'Playlists'],
   ['shuffle', 'Shuffle'], ['insights', 'Insights'], ['search', 'Search'], ['settings', 'Settings'],
 ];

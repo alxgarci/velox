@@ -339,6 +339,9 @@ export function SettingsScreen() {
       ] : []),
       tip({ label: 'Preview', value: 'Any key to exit', run: () => showScreensaver() }, 'See it now.'),
     ] },
+    { name: 'Live TV', icon: icons.tv, blurb: 'Playback of channels from your Plex server.', single: true, rows: () => [
+      tip(cycleRow('Force direct play', 'liveDirectPlay', { off: 'Off', on: 'On' }), 'Play the original channel stream. If the TV cannot play it, turn this off to let Plex convert it.'),
+    ] },
     { name: 'Account', icon: icons.person, blurb: 'Server, users, servers shared with you, signing out and resetting.', single: true, rows: () => [
       // A Home user who isn't the admin sees these but can't change them.
       tip({ label: 'Server', value: session.server ? session.server.name : '—', run: isAdmin() ? switchServer : () => {} },

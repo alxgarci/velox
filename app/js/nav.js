@@ -5,6 +5,7 @@ import { SeasonScreen } from './screens/season.js';
 import { GenresScreen } from './screens/genres.js';
 import { LibraryScreen } from './screens/library.js';
 import { PlayerScreen } from './screens/player.js';
+import { LiveTvScreen } from './screens/livetv.js';
 import { SearchScreen } from './screens/search.js';
 import { SettingsScreen } from './screens/settings.js';
 import { PersonScreen } from './screens/person.js';
@@ -151,6 +152,10 @@ export function selectEpisode(ep) {
 
 // A library opens on its tab from Settings → Library → Opens on
 // (Recommended by default), as Plex's apps.
+export function openLiveTv() {
+  router.push(LiveTvScreen(session.server));
+}
+
 export function openLibrary(section) {
   const tab = pref(section.type === 'show' ? 'libraryTabShows' : 'libraryTabMovies');
   router.push(libraryTab(section, tab));

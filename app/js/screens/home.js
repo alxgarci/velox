@@ -20,7 +20,7 @@ import { pref, prefsVersion } from '../util/prefs.js';
 import { shuffleFrom } from '../plex/shuffle.js';
 import { MENU_ICONS, givenIcon, shelfIcon, shelfKey, usualIcon, pickIcon } from '../ui/menuicons.js';
 import * as icons from '../ui/icons.js';
-import { openItem, playItem, selectEpisode, openLibrary, openSearch, openSettings, openWatchlist, openExplore, openInsights, openHub, openAwards, homeShuffle, itemMenu, removedFromContinueWatching, openShelf, openPlaylists, openAllCollections, openMergedLibrary } from '../nav.js';
+import { openItem, playItem, selectEpisode, openLibrary, openLiveTv, openSearch, openSettings, openWatchlist, openExplore, openInsights, openHub, openAwards, homeShuffle, itemMenu, removedFromContinueWatching, openShelf, openPlaylists, openAllCollections, openMergedLibrary } from '../nav.js';
 import { awardRow } from '../plex/awardrows.js';
 import { shelves, barShelves, arrangeHubs, homeRows, nameThemed, withShelfRows, shelvesVersion, slimHub } from '../util/shelves.js';
 import { smartRows, EARLY, refreshSmartTitles } from '../plex/smartrows.js';
@@ -171,6 +171,7 @@ export function HomeScreen() {
       .map(x => ({ navId: 'section:' + x.$srv + ':' + x.key, items: [{ label: sectionLabel(x), id: 'section', section: x, also: [] }] })))
       .concat(all.length ? [{ navId: 'shelves', items: inline.map(sh => ({ label: sh.title, id: 'shelf', shelf: sh }))
         .concat(all.length > inline.length ? [{ label: 'Pinned', id: 'shelves' }] : []) }] : [])
+      .concat([{ navId: 'live-tv', items: [{ label: 'Live TV', id: 'live-tv', sideIcon: icons.tv }] }])
       .concat([{ navId: 'explore', items: [{ label: 'Explore', id: 'explore', icon: icons.compass }] }])
       .concat([{ navId: 'watchlist', items: [{ label: 'Watchlist', id: 'watchlist', icon: icons.bookmark }] }])
       .concat(collectionSections.length ? [{ navId: 'collections', items: [{ label: 'Collections', id: 'collections', icon: icons.collection }] }] : [])
@@ -194,7 +195,7 @@ export function HomeScreen() {
       const seps = navItems.map((n, i) => sepAt(i));
       navItems.forEach((n, i) => {
         n.sepBefore = seps[i];
-        n.icon = n.icon || (n.id === 'home' ? icons.home : n.id === 'shelves' ? PIN : (n.iconKey && givenIcon(n.iconKey)) || usualIcon(n.shelf || n.section));
+        n.icon = n.icon || n.sideIcon || (n.id === 'home' ? icons.home : n.id === 'shelves' ? PIN : (n.iconKey && givenIcon(n.iconKey)) || usualIcon(n.shelf || n.section));
       });
       side.setItems(navItems);
       navFitted = true;
@@ -671,6 +672,7 @@ export function HomeScreen() {
       closeSide();
     } else if (n.id === 'section' && n.also && n.also.length) libraryMenu(n);
     else if (n.id === 'section') openLibrary(n.section);
+    else if (n.id === 'live-tv') openLiveTv();
     else if (n.id === 'shelf') openShelf(n.shelf);
     else if (n.id === 'shelves') {
       showMenu({ title: 'Pinned', anchor: n.el, oneLine: true, items: barShelves().map(sh => ({

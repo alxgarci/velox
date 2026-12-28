@@ -16,6 +16,7 @@ const DEFAULTS = {
   homeShuffle: 'unwatched', // home Shuffle button: { from: [[kind, key, title]] } (plex/shuffle.js); before: 'unwatched', 'all' or { shows }
   shuffleAsks: false,    // it asks which of them to play
   quality: 'auto',       // streaming quality, see util/quality.js
+  liveDirectPlay: 'off', // Live TV: play the tuner stream without conversion
   screensaver: 5,        // minutes without a key press (may be fractional); 0 = off
   screensaverLogo: 'logo', // 'logo', 'dvd', 'backdrops', 'posters', 'wall', 'spot', 'pipes', 'starfield', 'matrix', 'beziers' or 'scenes'
   screensaverScene: 'random', // scenes: 'random', 'aurora', 'nebula', 'plasma' (shown as Silk), 'fireflies', 'lava', 'waves', 'pool' or 'blackhole'
