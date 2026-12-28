@@ -29,6 +29,7 @@ export function LiveTvScreen(server) {
   const nowLine = h('div', 'live-now', el);
   const status = h('div', 'live-guide-status', el);
   const cache = new Map();
+  const channelRows = new Map();
   let channels = [];
   let lineupErrors = [];
   let channelIndex = 0;
@@ -58,6 +59,18 @@ export function LiveTvScreen(server) {
     img.onload = () => toggleClass(parent, 'has-image', true);
     img.onerror = () => { if (img.parentNode) img.parentNode.removeChild(img); };
     img.src = src;
+  }
+
+  function channelRow(channel) {
+    if (channelRows.has(channel)) return channelRows.get(channel);
+    const row = h('div', 'live-row');
+    const logo = h('div', 'live-channel', row);
+    h('span', 'live-channel-number', logo).textContent = channel.number;
+    image(logo, channel.thumb, 160, 64, 'live-channel-logo');
+    h('span', 'live-channel-name', logo).textContent = channel.title;
+    const entry = { row, logo, track: h('div', 'live-programmes', row) };
+    channelRows.set(channel, entry);
+    return entry;
   }
 
   function schedule(view) {
@@ -115,17 +128,15 @@ export function LiveTvScreen(server) {
       tick.style.left = x(t) + 'px';
       tick.textContent = stamp(t);
     }
-    rowsEl.innerHTML = '';
+    for (const [channel, entry] of channelRows) {
+      if (!view.includes(channel)) { entry.row.remove(); channelRows.delete(channel); }
+    }
     view.forEach((channel, i) => {
       const focused = firstRow + i === channelIndex;
-      const row = h('div', 'live-row', rowsEl);
-      const logo = h('div', 'live-channel', row);
-      const no = h('span', 'live-channel-number', logo);
-      no.textContent = channel.number;
-      image(logo, channel.thumb, 160, 64, 'live-channel-logo');
-      h('span', 'live-channel-name', logo).textContent = channel.title;
+      const { row, logo, track } = channelRow(channel);
+      if (rowsEl.children[i] !== row) rowsEl.insertBefore(row, rowsEl.children[i] || null);
       toggleClass(logo, 'focus', focused && focusChannel);
-      const track = h('div', 'live-programmes', row);
+      track.innerHTML = '';
       const visible = programmes(channel).filter(p => intersects(p, from, from + WINDOW));
       if (!visible.length && wanted.filter(entry => entry.lineup === channel.lineup).every(entry => entry.airings)) {
         h('span', 'live-no-programmes', track).textContent = 'No programme information';

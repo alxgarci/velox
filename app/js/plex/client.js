@@ -53,7 +53,7 @@ export class HttpError extends Error {
   }
 }
 
-export async function request(url, { method = 'GET', token, params, timeout = 15000, body, raw, headers: extra } = {}) {
+export async function request(url, { method = 'GET', token, params, timeout = 15000, body, raw, responseText, headers: extra } = {}) {
   const headers = Object.assign({ Accept: 'application/json' }, identity(), extra);
   if (token) headers['X-Plex-Token'] = token;
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -64,6 +64,7 @@ export async function request(url, { method = 'GET', token, params, timeout = 15
     if (!res.ok) throw new HttpError(res.status, full);
     if (raw) return res;
     const text = await res.text();
+    if (responseText) return text;
     return text ? JSON.parse(text) : {};
   } finally {
     clearTimeout(timer);

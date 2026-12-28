@@ -69,59 +69,105 @@ export function liveImage(server, path, width, height) {
   return localPath(path) ? server.image(path, width, height) : '';
 }
 
-async function tune(server, channel, id) {
-  const endpoint = '/livetv/dvrs/' + encodeURIComponent(channel.lineup.dvr) + '/channels/' + encodeURIComponent(channel.id) + '/tune';
-  const result = await get(server, endpoint, { method: 'POST', timeout: 30000, headers: { 'X-Plex-Session-Identifier': id } });
-  if (+result.status >= 400) throw new Error(result.message || 'Plex could not tune the channel (HTTP ' + result.status + ').');
-  const subscription = first(result.MediaSubscription);
-  const operation = first(subscription && subscription.MediaGrabOperation);
-  const item = first(result.Metadata) || first(subscription && (subscription.MetadataItem || subscription.Metadata))
-    || first(operation && (operation.Metadata || operation.MetadataItem || operation.Video)) || {};
-  const media = first(item.Media) || {};
-  const part = first(media.Part) || {};
-  const partPath = localPath(part.key) && /^\/livetv\/sessions\/[^/]+\//.test(part.key) ? part.key : '';
-  const sessionPath = /^(\/livetv\/sessions\/[^/?]+)(?:\/|\?|$)/;
-  const match = sessionPath.exec(item.key) || sessionPath.exec(partPath);
-  const path = match ? match[1] : media.uuid ? '/livetv/sessions/' + encodeURIComponent(media.uuid) : '';
-  if (!path) throw new Error(result.message || 'Plex did not return a live session.');
-  return { path, partPath, ratingKey: item.ratingKey, item };
+const SESSION_PATH = /^(\/livetv\/sessions\/[\w.-]+)(?:\/|\?|$)/;
+const PLAYLIST_PATH = /^\/livetv\/sessions\/[\w.-]+\/[\w.-]+\/index\.m3u8(?:\?|$)/i;
+const partOf = media => first(media && media.Part) || {};
+
+function playlist(path) {
+  const relative = typeof path === 'string' ? path.replace(/^https?:\/\/[^/]+/i, '') : '';
+  return localPath(relative) && PLAYLIST_PATH.test(relative) ? relative : '';
 }
 
-export function liveSession(server, channel, forceDirect) {
+async function tune(server, channel, id) {
+  const endpoint = '/livetv/dvrs/' + encodeURIComponent(channel.lineup.dvr) + '/channels/' + encodeURIComponent(channel.id) + '/tune';
+  const params = { 'X-Plex-Session-Identifier': id };
+  const result = await get(server, endpoint, { method: 'POST', timeout: 30000, params, headers: params });
+  const sub = first(result.MediaSubscription);
+  const operation = first(sub && sub.MediaGrabOperation);
+  const items = list(result.Metadata).concat(list(sub && (sub.MetadataItem || sub.Metadata)),
+    list(operation && (operation.Metadata || operation.MetadataItem)), list(operation && operation.Video));
+  const sources = [].concat(...items.map(item => list(item.Media)));
+  const item = items.find(item => SESSION_PATH.test(item.key)) || items[0] || {};
+  const media = sources.find(media => playlist(partOf(media).key)) || sources[0] || {};
+  const partPath = playlist(partOf(media).key);
+  const match = SESSION_PATH.exec(item.key) || SESSION_PATH.exec(partPath);
+  const streamId = media.uuid || (sources.find(source => source.uuid) || {}).uuid;
+  const path = match ? match[1] : streamId ? '/livetv/sessions/' + encodeURIComponent(streamId) : '';
+  // Only release the subscription returned by this tune. A grab operation
+  // has a different ID, and recording rules must never be deleted here.
+  const key = sub && /^(?:\/media\/subscriptions\/)?([\w-]+)$/.exec(String(sub.key || ''));
+  const recording = sub && (+sub.targetLibrarySectionID > 0 || +sub.targetSectionLocationID > 0 || /record/i.test(String(sub.type || '')));
+  const subscription = key && !recording ? key[1] : '';
+  const error = +result.status >= 400 || !path ? result.message || 'Plex did not return a playable live session.' : '';
+  return { path, partPath, ratingKey: item.ratingKey, item, media, subscription, error };
+}
+
+function copiesOriginal(media) {
+  const streams = list(partOf(media).Stream);
+  const copies = value => /^(?:copy|directstream|directplay)$/i.test(value || '');
+  return [1, 2].every(type => {
+    const kind = streams.filter(stream => +stream.streamType === type);
+    const decisions = kind.map(stream => stream.decision).filter(value => value && value !== 'ignore');
+    const overall = type === 1 ? media.videoDecision : media.audioDecision;
+    return (!overall || copies(overall)) && (decisions.length ? decisions.every(copies) : copies(overall));
+  });
+}
+
+export function liveSession(server, channel, { forceDirect, maxBitrate, resolution, audioChannels } = {}) {
   const id = uuid();
   const transcode = uuid();
   const headers = { 'X-Plex-Session-Identifier': id };
+  const location = connectionKind(server.uri) === 'local' ? 'lan' : 'wan';
   let tuned;
   let deciding;
   let closed = false;
   let closing;
   let reporting = Promise.resolve();
   const timeline = (live, state, time) => get(server, '/:/timeline', { headers, timeout: 5000, params: {
-    ...headers, key: live.path, ratingKey: live.ratingKey, state, hasMDE: 1,
+    ...headers, key: live.path, ratingKey: live.ratingKey || channel.id, state, hasMDE: 1,
     time, playbackTime: time, duration: Math.max(time, Number(live.item.duration) || 0),
   } });
   const pending = (releasing.get(server) || Promise.resolve()).then(() => closed ? null : tune(server, channel, id))
     .then(live => { tuned = live; return live; });
   return {
-    async url() {
+    media() { return tuned && tuned.media; },
+    canRemux() { return !!(tuned && tuned.path && !tuned.error); },
+    async url({ remux = false } = {}) {
       const live = await pending;
       if (closed || !live) return null;
+      if (live.error) throw new Error(live.error);
       const params = { ...identity(), ...headers, 'X-Plex-Token': server.token };
-      if (forceDirect) {
-        const path = live.partPath || live.path + '/' + encodeURIComponent(id) + '/index.m3u8?offset=-1.000000';
-        return withQuery(server.uri + path, params);
+      if (forceDirect && !remux) {
+        let path = live.partPath;
+        if (!path) {
+          const detail = await get(server, live.path, { headers });
+          path = playlist(partOf(first(first(detail.Metadata)?.Media)).key);
+        }
+        if (closed) return null;
+        if (!path) throw new Error('Plex did not return a Direct Play playlist for this channel.');
+        const url = withQuery(server.uri + path, { ...params, hasMDE: 1, location });
+        const manifest = await request(url, { responseText: true, timeout: 12000,
+          headers: { ...headers, Accept: 'application/vnd.apple.mpegurl' } });
+        if (!/^\s*#EXTM3U/.test(manifest)) throw new Error('Plex did not return an HLS playlist.');
+        return closed ? null : url;
       }
+      const codecs = forceDirect ? 'h264,hevc,mpeg2video&audioCodec=aac,ac3,eac3,mp2' : 'h264&audioCodec=aac,ac3,eac3';
+      const extra = ['add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=' + codecs + ')'];
+      if (!forceDirect && audioChannels) extra.push('add-limitation(scope=videoAudioCodec&scopeName=*&type=upperBound&name=audio.channels&value=' + audioChannels + '&replace=true)');
       const options = { ...params, 'X-Plex-Platform': 'Generic', path: live.path, session: transcode,
         hasMDE: 1, mediaIndex: 0, partIndex: 0, protocol: 'hls', directPlay: 0, directStream: 1, directStreamAudio: 1,
-        location: connectionKind(server.uri) === 'local' ? 'lan' : 'wan', fastSeek: 1, subtitles: 'none', copyts: 0,
-        'X-Plex-Incomplete-Segments': 1,
-        'X-Plex-Client-Profile-Extra': 'add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac,ac3,eac3)',
+        location, fastSeek: 1, subtitles: 'none', copyts: 0,
+        maxVideoBitrate: !forceDirect && maxBitrate ? maxBitrate : undefined,
+        videoResolution: !forceDirect && maxBitrate ? resolution : undefined,
+        'X-Plex-Incomplete-Segments': 1, 'X-Plex-Client-Profile-Extra': extra.join('+'),
       };
       const url = withQuery(server.uri + '/video/:/transcode/universal/start.m3u8', options);
       deciding = server.transcodeDecision(url);
       const reply = await deciding;
       const decision = reply.MediaContainer || reply;
-      if (+decision.generalDecisionCode >= 2000) throw new Error(decision.generalDecisionText || 'Plex refused to convert this channel.');
+      if (+decision.generalDecisionCode >= 2000) throw new Error(decision.generalDecisionText || 'Plex refused to play this channel.');
+      const output = first(first(decision.Metadata)?.Media);
+      if (forceDirect && (!output || !copiesOriginal(output))) throw new Error('Plex could not confirm original video and audio for this channel.');
       return closed ? null : url;
     },
     report(state, time) {
@@ -136,8 +182,13 @@ export function liveSession(server, channel, forceDirect) {
         if (!live) return;
         await reporting;
         if (deciding) await deciding.catch(() => {});
-        await timeline(live, 'stopped', 0).catch(() => {});
-        if (deciding) await server.stopTranscode(transcode);
+        if (live.path) await timeline(live, 'stopped', 0).catch(() => {});
+        await Promise.all([
+          deciding && server.stopTranscode(transcode),
+          live.subscription && request(server.uri + '/media/subscriptions/' + encodeURIComponent(live.subscription), {
+            method: 'DELETE', token: server.token, timeout: 5000, raw: true,
+          }).catch(() => {}),
+        ]);
       }).catch(() => {});
       releasing.set(server, closing);
       closing.then(() => { if (releasing.get(server) === closing) releasing.delete(server); });
