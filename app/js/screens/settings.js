@@ -8,7 +8,8 @@ import { pref, setPref, ORIGINAL_TITLES, originalTitleMode, DENSITY_STEPS, AUDIO
 import { session, signOut, useServer, signIn } from '../session.js';
 import { getServers, connect } from '../plex/auth.js';
 import { listShared, sharedOn, setSharedOn, connectShared } from '../plex/shared.js';
-import { loadHomeUsers, switchToUser, isAdmin } from '../homeUsers.js';
+import { isOled } from '../platform/tizen.js';
+import { cachedHomeUsers, loadHomeUsers, switchToUser, isAdmin } from '../homeUsers.js';
 import { setHud, hudEnabled } from '../ui/hud.js';
 import * as router from '../router.js';
 import { ServerPicker } from './login.js';
@@ -318,7 +319,8 @@ export function SettingsScreen() {
     ]) },
     { name: 'Screensaver', icon: icons.saverTv, blurb: 'Velox\'s own screensaver.', single: true, rows: () => [
       tip(screensaverRow(), 'How long Velox waits without a key press before its screensaver.'),
-      ...(pref('screensaver') ? [tip(toggleRow('Instead of the TV\'s', 'ownScreensaver'), 'Keep the TV\'s own screensaver from coming up over Velox, so Velox\'s always comes instead. Its pictures keep moving, which protects an OLED screen the same way.')] : []),
+      ...(pref('screensaver') ? [tip(toggleRow('Instead of the TV\'s', 'ownScreensaver'), 'Keep the TV\'s own screensaver from coming up over Velox, so Velox\'s always comes instead. Its pictures keep moving, which protects an OLED screen the same way.'
+        + (isOled() ? ' On this TV it then starts after 1½ minutes at the latest: the TV\'s own comes after two.' : ''))] : []),
       tip({ label: 'Style', value: SAVER_STYLES[pref('screensaverLogo')] || 'Velox logo', run: () => pickFrom('Style', 'screensaverLogo', SAVER_STYLES), adjust: moveSaverStyle }, 'What the screensaver shows.'),
       ...(pref('screensaverLogo') === 'backdrops' ? [tip(toggleRow('Title and clock', 'screensaverText'), 'The title and the time over the backdrops.')] : []),
       ...(pref('screensaverLogo') === 'spot' ? [tip(cycleRow('Look', 'spotLook', SPOT_LOOKS), 'Spotlight: the poster beside its story and your history with it. Pan: close up across the poster, then the whole of it beside its title.')] : []),
@@ -733,8 +735,7 @@ export function SettingsScreen() {
     return r.hidden.length ? r.hidden.length + ' hidden' : 'Your order';
   }
   // Home's top bar for this user: OK shows or hides an entry, ◀ ▶ move it.
-  // Home stays first; Settings can't be hidden. Under Pinned, each pinned
-  // collection and playlist: ◀ ▶ move it among the pinned ones, OK unpins it.
+  // Your picture (with a Plex Home) stays first; it can be hidden, Settings can't. Under Pinned, ◀ ▶ moves a collection or playlist, and OK unpins it.
   function topBarLabel() {
     const t = topBar();
     if (!t.order.length && !t.hidden.length) return 'The usual order';
@@ -810,7 +811,8 @@ export function SettingsScreen() {
     const ids = list.map(e => e.navId);
     let menu = null;
     // Menu rows: the entries, with the pinned ones listed under Pinned.
-    const rows = [];
+    const rows = cachedHomeUsers().length > 1 ? [{ entry: { navId: 'profile', title: 'Profile (switch user)' }, i: -1 }] : [];
+    const lead = rows.length;
     list.forEach((e, i) => {
       rows.push({ entry: e, i });
       if (e.navId === 'shelves') barShelves().forEach(sh => rows.push({ shelf: sh }));
@@ -838,18 +840,18 @@ export function SettingsScreen() {
           if (fixed) return;
           const t = topBar();
           t.hidden = shown ? t.hidden.concat([e.navId]) : t.hidden.filter(id => id !== e.navId);
-          if (!t.order.length) t.order = ids.slice();
+          if (!t.order.length && i >= 0) t.order = ids.slice();
           setTopBar(t);
           reopen(ri);
         },
-        adjust: dir => {
+        adjust: i < 0 ? undefined : dir => {
           const j = i + dir;
           if (j < 0 || j >= ids.length) return;
           const t = ids[i]; ids[i] = ids[j]; ids[j] = t;
           setTopBar({ order: ids, hidden: topBar().hidden });
           // Where the moved entry lands, counting the pinned rows under Pinned.
           const pinned = barShelves().length;
-          let row = 0;
+          let row = lead;
           for (let k = 0; k < j; k++) row += 1 + (ids[k] === 'shelves' ? pinned : 0);
           reopen(row);
         },

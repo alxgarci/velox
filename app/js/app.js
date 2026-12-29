@@ -36,17 +36,20 @@ function goLogin() {
 }
 
 async function verify() {
+  const { token, server } = session;
+  const current = () => session.token === token && session.server === server;
   // Home already painted from cache; make sure the saved connection still works.
   try {
-    await session.server.get('/identity');
+    await server.get('/identity');
   } catch (e) {
+    if (!current()) return;
     if (e.status === 401) { signOut(); goLogin(); return; }
     warn('saved server unreachable, re-resolving', e.message);
     try {
-      await reconnect();
-      goHome();
+      const connected = await reconnect();
+      if (connected && session.server === connected && router.top().name !== 'whos') goHome();
     } catch (err) {
-      if (err.status === 401) { signOut(); goLogin(); }
+      if (current() && err.status === 401) { signOut(); goLogin(); }
     }
   }
 }
@@ -91,12 +94,12 @@ function start() {
     if (pref('pickUserAtStart') && !pickedUser) {
       pickedUser = true;
       const show = users => {
-        if (users.length > 1) router.reset(WhosWatchingScreen(users, { onDone: start }));
+        if (users.length > 1) router.reset(WhosWatchingScreen({ fresh, onDone: start }));
         else start();
       };
       const cached = cachedHomeUsers();
       const fresh = loadHomeUsers();
-      if (cached.length) { show(cached); fresh.catch(() => {}); } // fresher list for next time
+      if (cached.length) { show(cached); fresh.catch(() => {}); } // the screen takes the fresher list when it comes
       else {
         // Nothing saved yet: ask plex.tv, but don't hold up the start for long.
         const timeout = new Promise(resolve => setTimeout(() => resolve(null), 4000));

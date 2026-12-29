@@ -278,8 +278,10 @@ export function TvCheckScreen() {
     });
     await step('Startup animations', async () => (await workerCanvas() ? ['ok', ''] : ['bad', 'no canvas in a worker']));
     await step('Moving around', async () => {
+      // This page standing still first: the most the TV shows now (50 or 60 a second).
+      const still = await frames(() => sleep(1500));
       const r = await movement();
-      return r ? [r.fps >= 40 ? 'ok' : 'note', r.fps + ' fps, slowest 5% ' + r.p95 + ' ms, worst ' + r.max + ' ms'] : ['note', 'not measured'];
+      return r ? [r.fps >= 40 ? 'ok' : 'note', r.fps + ' of ' + Math.max(r.fps, still ? still.fps : 0) + ' fps, slowest 5% ' + r.p95 + ' ms, worst ' + r.max + ' ms'] : ['note', 'not measured'];
     });
     await step('Home bar tiles', async () => { const s = previewState(); return [s === 'ok' ? 'ok' : s === 'not accepted' ? 'bad' : 'note', s]; });
     await step('Typing on a phone', async () => {
@@ -330,7 +332,8 @@ export function TvCheckScreen() {
 
   function report() {
     const d = deviceInfo();
-    const chrome = /Chrome\/(\d+)/.exec(navigator.userAgent);
+    // Samsung's has no "Chrome/": "(KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36".
+    const chrome = /(?:Chrome\/|Gecko\) )(\d+)\./.exec(navigator.userAgent);
     const tv = d.model + ', Tizen ' + (d.version || '?') + ', Chrome ' + (chrome ? chrome[1] : '?');
     const lines = results.map(r => ({ ok: 'ok', bad: 'BAD', note: 'note', run: 'stopped' })[r.state] + ' ' + r.name + (r.text ? ': ' + r.text : ''));
     const errs = recentErrors();
